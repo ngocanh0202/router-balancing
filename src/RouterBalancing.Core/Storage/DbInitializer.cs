@@ -13,6 +13,15 @@ public static class DbInitializer
     // Spec §2: identifier ≤50 ký tự — SQLite không enforce HasMaxLength(50) nên phải cắt ngay khi backfill.
     private const int MaxIdentifierLength = 50;
 
+    /// <summary>Handoff chỉ chạy khi hai generations cùng expand-only schema major.</summary>
+    public static void EnsureHandoffSchemaCompatible(int currentMajor, int requiredMajor)
+    {
+        if (currentMajor <= 0 || requiredMajor <= 0)
+            throw new ArgumentOutOfRangeException(nameof(currentMajor));
+        if (currentMajor != requiredMajor)
+            throw new InvalidOperationException("Breaking schema changes require the maintenance update flow.");
+    }
+
     /// <summary>Tạo factory theo đường dẫn chuẩn rồi migrate — tiện cho app startup.</summary>
     /// <param name="legacyKeyProtector">Cần để giải mã apiKey cũ trong settings sang bảng ClientKeys.</param>
     public static void Initialize(ISecretProtector? legacyKeyProtector = null)
@@ -23,16 +32,23 @@ public static class DbInitializer
         Initialize(new SimpleFactory(options), legacyKeyProtector);
     }
 
+    /// <param name="progress">Nhận mốc startup không chứa dữ liệu nhạy cảm để chẩn đoán cold-start.</param>
     public static void Initialize(IDbContextFactory<RouterBalancingDbContext> factory,
-        ISecretProtector? legacyKeyProtector = null)
+        ISecretProtector? legacyKeyProtector = null, Action<string>? progress = null)
     {
         Directory.CreateDirectory(StoragePathProvider.GetDataDirectory());
         using var db = factory.CreateDbContext();
-        DeleteStaleMigrationLock(db);
+        progress?.Invoke("DatabaseLockCheck");
+        DeleteStaleMigrationLock(db, progress);
+        progress?.Invoke("DatabaseLockChecked");
         db.Database.Migrate();
-        SeedFreeProviders(db);
+        progress?.Invoke("DatabaseMigrated");
+        SeedFreeProviders(db, progress);
+        progress?.Invoke("FreeProvidersSeeded");
         BackfillIdentifiers(db);
+        progress?.Invoke("IdentifiersBackfilled");
         MigrateLegacyApiKey(db, legacyKeyProtector);
+        progress?.Invoke("LegacyApiKeyMigrated");
     }
 
     /// <summary>
@@ -45,7 +61,7 @@ public static class DbInitializer
     /// khi chạm DB nên instance này là instance duy nhất của file — hàng kẹt chắc chắn là
     /// di sản của process đã chết, không có migrator nào đang sống thật sự để tranh lock.
     /// </summary>
-    private static void DeleteStaleMigrationLock(RouterBalancingDbContext db)
+    private static void DeleteStaleMigrationLock(RouterBalancingDbContext db, Action<string>? progress = null)
     {
         // File chưa tồn tại = DB mới tinh, không thể có lock kẹt. Bắt buộc skip tại đây,
         // không chỉ check bảng: connection mở với Mode=ReadWriteCreate sẽ TẠO file rỗng
@@ -53,13 +69,20 @@ public static class DbInitializer
         // (nơi chạy PRAGMA journal_mode='wal') → DB chạy rollback-journal thay vì WAL,
         // writer kẹt với reader → lỗi "database is locked" ngẫu nhiên ở pipeline.
         var dataSource = db.Database.GetDbConnection().DataSource;
-        if (!File.Exists(dataSource)) return;
+        progress?.Invoke("DatabasePathResolved");
+        if (!File.Exists(dataSource))
+        {
+            progress?.Invoke("DatabaseMissing");
+            return;
+        }
+        progress?.Invoke("DatabaseExists");
 
         // Bảng được EF tạo lázay trong lần Migrate đầu tiên — file có thể tồn tại nhưng
         // chưa từng migrate, DELETE sẽ ném "no such table" nếu không kiểm tra trước.
         var lockTableExists = db.Database
             .SqlQueryRaw<string>("SELECT name FROM sqlite_master WHERE type='table' AND name='__EFMigrationsLock'")
             .ToList();
+        progress?.Invoke("MigrationLockTableQueried");
         if (lockTableExists.Count == 0) return;
 
         // Đọc Timestamp trước khi xóa để log ghi được dấu vết thời điểm process đã chết
@@ -67,9 +90,11 @@ public static class DbInitializer
         var leftover = db.Database
             .SqlQueryRaw<string>("SELECT \"Timestamp\" FROM \"__EFMigrationsLock\"")
             .ToList();
+        progress?.Invoke("MigrationLockRowsQueried");
         if (leftover.Count == 0) return;
 
         db.Database.ExecuteSqlRaw("DELETE FROM \"__EFMigrationsLock\"");
+        progress?.Invoke("StaleMigrationLockDeleted");
 
         // Chỉ ghi startup-error.log khi đang vận hành DB production — test chạy trên DB tạm
         // trong thư mục temp, không được ghi nhiễu (và hiểu sai) log lỗi khởi động thật.
@@ -92,9 +117,12 @@ public static class DbInitializer
     /// đổi tên (§13: không nhân đôi) hay sửa URL không bao giờ bị đụng tới/ghé lại.
     /// Chạy trước BackfillIdentifiers để Identifier được slugify từ Name ngay lần đầu.
     /// </summary>
-    private static void SeedFreeProviders(RouterBalancingDbContext db)
+    private static void SeedFreeProviders(RouterBalancingDbContext db, Action<string>? progress = null)
     {
-        if (db.Providers.Any(p => p.IsPreset)) return;
+        progress?.Invoke("FreeProviderSeedQuery");
+        var hasPresets = db.Providers.Any(p => p.IsPreset);
+        progress?.Invoke("FreeProviderSeedQueried");
+        if (hasPresets) return;
 
         foreach (var entry in FreeProviderCatalog.Entries)
         {
@@ -108,7 +136,9 @@ public static class DbInitializer
                 MaxConcurrent = 4,
             });
         }
+        progress?.Invoke("FreeProviderSeedSave");
         db.SaveChanges();
+        progress?.Invoke("FreeProviderSeedSaved");
     }
 
     /// <summary>
